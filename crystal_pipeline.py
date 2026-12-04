@@ -58,8 +58,16 @@ DIMPLE_OUTDIR = "dimple_out"
 # "-M0" (always run molecular replacement). "" = DIMPLE defaults.
 DIMPLE_EXTRA_ARGS = ""
 
-# Pipeline mode
-MODE = "full"   # "full", "aimless-only", "dimple-only", "pandda-copy"
+# Pipeline mode - what each mode runs:
+#   "full"          XDS -> pointless/aimless/ctruncate/freerflag -> DIMPLE
+#   "aimless-only"  pointless/aimless/ctruncate/freerflag -> DIMPLE
+#                   (skips XDS; starts from AIMLESS_INPUT_FILE, see below)
+#   "dimple-only"   DIMPLE only (needs Final_with_FreeR.mtz from an earlier run)
+#   "pandda-copy"   copies datasets that pass the PanDDA filter into PANDDA_RUN_DIR
+# DIMPLE only runs when DIMPLE_PDB is set (not None).
+# The PanDDA copy is never run automatically: after "full", "aimless-only"
+# or "dimple-only" has finished, run the script again with MODE = "pandda-copy".
+MODE = "full"  
 
 # Timeouts
 XDS_TIMEOUT_SECONDS = 3600
