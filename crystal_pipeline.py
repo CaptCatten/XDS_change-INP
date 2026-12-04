@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from datetime import datetime
 from dataclasses import dataclass
 
@@ -65,9 +66,13 @@ DIMPLE_EXTRA_ARGS = ""
 #   "dimple-only"   DIMPLE only (needs Final_with_FreeR.mtz from an earlier run)
 #   "pandda-copy"   copies datasets that pass the PanDDA filter into PANDDA_RUN_DIR
 # DIMPLE only runs when DIMPLE_PDB is set (not None).
-# The PanDDA copy is never run automatically: after "full", "aimless-only"
-# or "dimple-only" has finished, run the script again with MODE = "pandda-copy".
-MODE = "full"  
+MODE = "full"
+
+# Also run the PanDDA copy at the end of "full", "aimless-only" or
+# "dimple-only" mode? True = yes, False = no (then run the script again
+# with MODE = "pandda-copy" when you want it). Uses the filter settings
+# in the PanDDA copy section below.
+PANDDA_COPY_AFTER = False
 
 # Timeouts
 XDS_TIMEOUT_SECONDS = 3600
@@ -88,10 +93,10 @@ LOG_SUBDIR = "logs"
 # Debug flag: show subprocess output if True
 DEBUG = False
 
-# ---------------- PanDDA copy (MODE = "pandda-copy") ----------------
+# ---------------- PanDDA copy (MODE = "pandda-copy" or PANDDA_COPY_AFTER = True) ----------------
 # Collects Merged.mtz, final.mtz and final.pdb of every dataset that
 # passes the filter below into PANDDA_RUN_DIR/<dataset_id>/.
-# Run this after DIMPLE has finished (full or dimple-only mode).
+# Needs DIMPLE output, so it only makes sense after DIMPLE has run.
 PANDDA_RUN_DIR = os.path.join(ROOT_DIR, "PanDDA_run")
 
 # Filter. Set any of these to None to skip that check.
@@ -137,6 +142,7 @@ class PipelineEnv:
     pandda_res_cutoff: float | None = None
     pandda_rfree_cutoff: float | None = None
     pandda_filtered_file: str = ""
+    pandda_copy_after: bool = False
     cpu_cores: int | None = None
     debug: bool = False
 
@@ -165,6 +171,7 @@ ENV = PipelineEnv(
     pandda_res_cutoff=PANDDA_RES_CUTOFF,
     pandda_rfree_cutoff=PANDDA_RFREE_CUTOFF,
     pandda_filtered_file=PANDDA_FILTERED_FILE,
+    pandda_copy_after=PANDDA_COPY_AFTER,
     cpu_cores=CPU_CORES,
     debug=DEBUG,
 )
@@ -793,6 +800,45 @@ def run_dimple(folder, pdb, outdir, env: PipelineEnv):
 # PIPELINE MODES
 # ============================================================
 
+def process_datasets(dataset_dirs, env: PipelineEnv, process_one):
+    """Run process_one(ds, failures) for every dataset folder.
+    An unexpected error in one dataset is logged and that dataset is skipped,
+    so the rest of the batch still runs. Ctrl-C still stops everything.
+    Returns the list of (dataset_id, reason) for datasets that failed."""
+    failures = []
+    total = len(dataset_dirs)
+    for n, subdir in enumerate(dataset_dirs, 1):
+        ds = derive_dataset_info_from_xds_dir(subdir, env.root_dir)
+        progress_bar(n - 1, total, f"now: {ds.dataset_id}")
+        try:
+            process_one(ds, failures)
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            print(f"UNEXPECTED ERROR for '{ds.dataset_id}': {type(e).__name__}: {e}")
+            try:
+                err_log = log_file(ds.processing_dir, "pipeline_error.log", env)
+                with open(err_log, "w") as f:
+                    traceback.print_exc(file=f)
+                print(f"  Details: {err_log}")
+            except Exception:
+                traceback.print_exc()
+            print("  Skipping this dataset and continuing with the next one.")
+            failures.append((ds.dataset_id, f"unexpected error ({type(e).__name__}: {e})"))
+    progress_bar(total, total, "finished")
+    return failures
+
+
+def print_failures(failures):
+    if not failures:
+        print("All datasets finished without errors.\n")
+        return
+    print(f"{len(failures)} dataset(s) failed or were skipped:")
+    for dataset_id, reason in failures:
+        print(f"  - {dataset_id}: {reason}")
+    print()
+
+
 def full_pipeline(env: PipelineEnv):
     print(f"\n=== FULL MODE: Starting batch processing in: {env.root_dir} ===")
     jobs, threads = split_cpu_cores(resolve_cpu_cores(env.cpu_cores))
@@ -804,12 +850,9 @@ def full_pipeline(env: PipelineEnv):
 
     dataset_dirs = [d for d, _, f in walk_sorted(env.root_dir, [env.pandda_run_dir])
                     if "XDS.INP" in f]
-    total = len(dataset_dirs)
-    print(f"Found {total} dataset(s).")
+    print(f"Found {len(dataset_dirs)} dataset(s).")
 
-    for n, subdir in enumerate(dataset_dirs, 1):
-        ds = derive_dataset_info_from_xds_dir(subdir, env.root_dir)
-        progress_bar(n - 1, total, f"now: {ds.dataset_id}")
+    def process_one(ds, failures):
         print(f"\n--- Dataset: {ds.dataset_id} ---")
         print(f"    Processing dir: {ds.processing_dir}")
         print(f"    Raw lookup dir: {os.path.join(env.raw_data_base_dir, ds.dataset_rel)}")
@@ -830,39 +873,48 @@ def full_pipeline(env: PipelineEnv):
         except Exception as e:
             print(f"XDS.INP modification failed for '{ds.dataset_id}': {e}")
             counts["xds_fail"] += 1
-            continue
+            failures.append((ds.dataset_id, f"XDS.INP modification failed ({e})"))
+            return
 
         if not run_xds(ds.processing_dir, env):
             counts["xds_fail"] += 1
-            continue
+            failures.append((ds.dataset_id, "XDS failed"))
+            return
         counts["xds_ok"] += 1
 
         result = run_ccp4_pipeline(ds.processing_dir, env, input_mode="hkl")
         if result is None:
             counts["ccp4_fail"] += 1
-            continue
+            failures.append((ds.dataset_id, "CCP4 failed"))
+            return
         counts["ccp4_ok"] += 1
 
         sg, aimless_res = result
-        final_pdb = None
+        run_dimple_and_summarise(ds, env, counts, failures, aimless_res)
 
-        if env.dimple_pdb is not None:
-            dimple_ok, blobs, final_pdb = run_dimple(ds.processing_dir, env.dimple_pdb, env.dimple_outdir, env)
-            if dimple_ok:
-                counts["dimple_ok"] += 1
-                if blobs > 0:
-                    counts["blobs_found"] += 1
-            else:
-                counts["dimple_fail"] += 1
-
-        cryst, res, rfree = parse_final_pdb(final_pdb)
-        if not res and aimless_res != "UNKNOWN":
-            res = aimless_res   # fall back to aimless resolution if no DIMPLE result
-        append_summary_line(env.summary_file, ds.dataset_id, cryst, res, rfree)
-
-    progress_bar(total, total, "finished")
+    failures = process_datasets(dataset_dirs, env, process_one)
     print(f"\nSummary written to: {env.summary_file}")
     print_counter(counts, env)
+    print_failures(failures)
+
+
+def run_dimple_and_summarise(ds, env: PipelineEnv, counts, failures, aimless_res):
+    """Run DIMPLE (if DIMPLE_PDB is set) and add the dataset to summary.txt."""
+    final_pdb = None
+    if env.dimple_pdb is not None:
+        dimple_ok, blobs, final_pdb = run_dimple(ds.processing_dir, env.dimple_pdb, env.dimple_outdir, env)
+        if dimple_ok:
+            counts["dimple_ok"] += 1
+            if blobs > 0:
+                counts["blobs_found"] += 1
+        else:
+            counts["dimple_fail"] += 1
+            failures.append((ds.dataset_id, "DIMPLE failed"))
+
+    cryst, res, rfree = parse_final_pdb(final_pdb)
+    if not res and aimless_res != "UNKNOWN":
+        res = aimless_res   # fall back to aimless resolution if no DIMPLE result
+    append_summary_line(env.summary_file, ds.dataset_id, cryst, res, rfree)
 
 
 def aimless_only(env: PipelineEnv):
@@ -881,41 +933,26 @@ def aimless_only(env: PipelineEnv):
 
     dataset_dirs = [d for d, _, f in walk_sorted(env.root_dir, [env.pandda_run_dir])
                     if env.aimless_input_file in f]
-    total = len(dataset_dirs)
-    print(f"Found {total} dataset(s).")
+    print(f"Found {len(dataset_dirs)} dataset(s).")
 
-    for n, subdir in enumerate(dataset_dirs, 1):
-        ds = derive_dataset_info_from_xds_dir(subdir, env.root_dir)
-        progress_bar(n - 1, total, f"now: {ds.dataset_id}")
+    def process_one(ds, failures):
         print(f"\n--- CCP4-only dataset: {ds.dataset_id} ---")
 
         hklin_path = os.path.join(ds.processing_dir, env.aimless_input_file)
         result = run_ccp4_pipeline(ds.processing_dir, env, input_mode=input_mode, hklin_path=hklin_path)
         if result is None:
             counts["ccp4_fail"] += 1
-            continue
+            failures.append((ds.dataset_id, "CCP4 failed"))
+            return
         counts["ccp4_ok"] += 1
 
         sg, aimless_res = result
-        final_pdb = None
+        run_dimple_and_summarise(ds, env, counts, failures, aimless_res)
 
-        if env.dimple_pdb is not None:
-            dimple_ok, blobs, final_pdb = run_dimple(ds.processing_dir, env.dimple_pdb, env.dimple_outdir, env)
-            if dimple_ok:
-                counts["dimple_ok"] += 1
-                if blobs > 0:
-                    counts["blobs_found"] += 1
-            else:
-                counts["dimple_fail"] += 1
-
-        cryst, res, rfree = parse_final_pdb(final_pdb)
-        if not res and aimless_res != "UNKNOWN":
-            res = aimless_res   # fall back to aimless resolution if no DIMPLE result
-        append_summary_line(env.summary_file, ds.dataset_id, cryst, res, rfree)
-
-    progress_bar(total, total, "finished")
+    failures = process_datasets(dataset_dirs, env, process_one)
     print(f"\nSummary written to: {env.summary_file}")
     print_counter(counts, env)
+    print_failures(failures)
 
 
 def dimple_only(env: PipelineEnv):
@@ -931,32 +968,17 @@ def dimple_only(env: PipelineEnv):
 
     dataset_dirs = [d for d, _, f in walk_sorted(env.root_dir, [env.pandda_run_dir])
                     if "Final_with_FreeR.mtz" in f]
-    total = len(dataset_dirs)
-    print(f"Found {total} dataset(s).")
+    print(f"Found {len(dataset_dirs)} dataset(s).")
 
-    for n, subdir in enumerate(dataset_dirs, 1):
-        ds = derive_dataset_info_from_xds_dir(subdir, env.root_dir)
-        progress_bar(n - 1, total, f"now: {ds.dataset_id}")
+    def process_one(ds, failures):
         print(f"\n--- DIMPLE-only dataset: {ds.dataset_id} ---")
-
         sg, aimless_res = parse_aimless_summary(find_log(ds.processing_dir, "aimless.log", env))
+        run_dimple_and_summarise(ds, env, counts, failures, aimless_res)
 
-        dimple_ok, blobs, final_pdb = run_dimple(ds.processing_dir, env.dimple_pdb, env.dimple_outdir, env)
-        if dimple_ok:
-            counts["dimple_ok"] += 1
-            if blobs > 0:
-                counts["blobs_found"] += 1
-        else:
-            counts["dimple_fail"] += 1
-
-        cryst, res, rfree = parse_final_pdb(final_pdb)
-        if not res and aimless_res != "UNKNOWN":
-            res = aimless_res   # fall back to aimless resolution if no DIMPLE result
-        append_summary_line(env.summary_file, ds.dataset_id, cryst, res, rfree)
-
-    progress_bar(total, total, "finished")
+    failures = process_datasets(dataset_dirs, env, process_one)
     print(f"\nSummary written to: {env.summary_file}")
     print_counter(counts, env)
+    print_failures(failures)
 
 
 def _find_file(folder, outdir, filename, skip_dir=None):
@@ -1013,32 +1035,30 @@ def pandda_copy(env: PipelineEnv):
     os.makedirs(env.pandda_run_dir, exist_ok=True)
     write_summary_header(env.pandda_filtered_file)
 
-    n_copied = n_filtered = n_missing = 0
+    n = {"copied": 0, "filtered": 0, "missing": 0}
     pandda_abs = os.path.abspath(env.pandda_run_dir)
 
     dataset_dirs = [d for d, _, f in walk_sorted(env.root_dir, [env.pandda_run_dir])
                     if "Merged.mtz" in f]
-    total = len(dataset_dirs)
-    print(f"Found {total} dataset(s).")
+    print(f"Found {len(dataset_dirs)} dataset(s).")
 
-    for n, subdir in enumerate(dataset_dirs, 1):
-        ds = derive_dataset_info_from_xds_dir(subdir, env.root_dir)
-        progress_bar(n - 1, total, f"now: {ds.dataset_id}")
+    def process_one(ds, failures):
         merged_mtz = os.path.join(ds.processing_dir, "Merged.mtz")
         final_pdb = _find_file(ds.processing_dir, env.dimple_outdir, "final.pdb", pandda_abs)
         final_mtz = _find_file(ds.processing_dir, env.dimple_outdir, "final.mtz", pandda_abs)
 
         if final_pdb is None or final_mtz is None:
             print(f"Skipped '{ds.dataset_id}': final.pdb / final.mtz not found (did DIMPLE run?)")
-            n_missing += 1
-            continue
+            n["missing"] += 1
+            failures.append((ds.dataset_id, "no DIMPLE output (final.pdb / final.mtz)"))
+            return
 
         cryst, res, rfree = parse_final_pdb(final_pdb)
         ok, reason = passes_pandda_filter(cryst, res, rfree, env)
         if not ok:
             print(f"Filtered out '{ds.dataset_id}': {reason}")
-            n_filtered += 1
-            continue
+            n["filtered"] += 1
+            return
 
         dest = os.path.join(env.pandda_run_dir, ds.dataset_id)
         os.makedirs(dest, exist_ok=True)
@@ -1046,20 +1066,38 @@ def pandda_copy(env: PipelineEnv):
             shutil.copy2(src, dest)
         append_summary_line(env.pandda_filtered_file, ds.dataset_id, cryst, res, rfree)
         print(f"Copied '{ds.dataset_id}' -> {dest}")
-        n_copied += 1
+        n["copied"] += 1
 
-    progress_bar(total, total, "finished")
+    failures = process_datasets(dataset_dirs, env, process_one)
     print(f"\nFiltered list written to: {env.pandda_filtered_file}")
     print(f"\n{'='*52}")
-    print(f"  Copied to PanDDA_run:      {n_copied:>4}")
-    print(f"  Did not pass filter:       {n_filtered:>4}")
-    print(f"  Missing DIMPLE output:     {n_missing:>4}")
+    print(f"  Copied to PanDDA_run:      {n['copied']:>4}")
+    print(f"  Did not pass filter:       {n['filtered']:>4}")
+    print(f"  Missing DIMPLE output:     {n['missing']:>4}")
     print(f"{'='*52}\n")
+    print_failures(failures)
 
 
 # ============================================================
 # MAIN
 # ============================================================
+
+def run_mode(mode, env: PipelineEnv):
+    modes = {"full": full_pipeline, "aimless-only": aimless_only,
+             "dimple-only": dimple_only, "pandda-copy": pandda_copy}
+    if mode not in modes:
+        print(f"ERROR: Unknown MODE='{mode}'. Use 'full', 'aimless-only', 'dimple-only', or 'pandda-copy'.")
+        return
+    modes[mode](env)
+    if env.pandda_copy_after and mode != "pandda-copy":
+        if env.dimple_pdb is None:
+            print("PANDDA_COPY_AFTER is True, but DIMPLE_PDB is None, so there is "
+                  "no DIMPLE output to copy. Skipping the PanDDA copy.")
+        else:
+            print("PANDDA_COPY_AFTER = True: now copying datasets for PanDDA.")
+            pandda_copy(env)
+
+
 if __name__ == "__main__":
     print("\n====================================================")
     print("  WARNING")
@@ -1076,13 +1114,5 @@ if __name__ == "__main__":
         print("Fix the USER CONFIGURATION section and run again.")
         sys.exit(1)
 
-    if MODE == "aimless-only":
-        aimless_only(ENV)
-    elif MODE == "full":
-        full_pipeline(ENV)
-    elif MODE == "dimple-only":
-        dimple_only(ENV)
-    elif MODE == "pandda-copy":
-        pandda_copy(ENV)
-    else:
-        print(f"ERROR: Unknown MODE='{MODE}'. Use 'full', 'aimless-only', 'dimple-only', or 'pandda-copy'.")
+    run_mode(MODE, ENV)
+
