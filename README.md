@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> **This repository is retired and kept only for reference.**
+> The maintained version of the pipeline is now at
+> **[CaptCatten/crystal_pipeline](https://github.com/CaptCatten/crystal_pipeline)**.
+>
+> - `crystal_pipeline.py` here is the last version before the move; it is identical to the first version in the new repository.
+> - The other scripts (`XDS_aimless.py`, `XDS_to_dimple.py`, `dimple_run.py`, `dimple_check.py`, `aimless_readout.py`, `PanDDa_copy.py`, `clean_up_for_pandda.py`, `merge.py`, `calculate_missing_values.py`) are older single-step tools. `crystal_pipeline.py` replaces them.
+> - `calculate_missing_values.py` (uniqueify + cad + phenix.maps) is no longer needed: DIMPLE already completes the reflection set, and its `final.mtz` contains filled 2mFo-DFc map coefficients (`FWT`/`PHWT`).
+
 crystal_pipeline.py
 This script processes every dataset under one visit in a single batch: XDS -> CCP4 (pointless, aimless, ctruncate, freerflag) -> DIMPLE (optional). It can then copy the good datasets into a folder ready for PanDDA.
 
